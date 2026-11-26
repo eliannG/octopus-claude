@@ -22,11 +22,14 @@ const MAX_BODY = 12 * 1024 * 1024;      // la foto del cerebro (cientos de KB) y
 const TIMEOUT = +(process.env.CLAUDE_TIMEOUT_MS || 120_000);
 const MAX_PARALLEL = +(process.env.MAX_PARALLEL || 2);
 const MODELS = new Set(["haiku", "sonnet", "opus"]);
+const EFFORTS = new Set(["low", "medium", "high"]);   // Haiku primero con esfuerzo alto (lo pide el Worker)
 const MEDIA = new Set(["image/jpeg", "image/png", "image/webp", "image/gif"]);
 if (TOKEN.length < 24) { console.error("Falta OCTOPUS_VM_TOKEN (mínimo 24 caracteres)."); process.exit(1); }
 // el token de `claude setup-token` sale cortado en varios renglones en la terminal: al copiarlo suelen venir saltos de
 // línea o espacios en el medio, y así Claude Code no lo acepta. Se limpian acá.
 if (process.env.CLAUDE_CODE_OAUTH_TOKEN) process.env.CLAUDE_CODE_OAUTH_TOKEN = process.env.CLAUDE_CODE_OAUTH_TOKEN.replace(/\s+/g, "");
+// si se pegó con texto alrededor («Your OAuth token: sk-ant-oat01-…»), se queda solo con el token
+{ const m = /sk-ant-oat\d*-[A-Za-z0-9_-]+/.exec(process.env.CLAUDE_CODE_OAUTH_TOKEN || ""); if (m) process.env.CLAUDE_CODE_OAUTH_TOKEN = m[0]; }
 {
   const t = process.env.CLAUDE_CODE_OAUTH_TOKEN || "";
   // sin mostrarlo: solo si tiene la forma de un token de setup-token (empieza con sk-ant-oat y es largo)
@@ -45,11 +48,11 @@ const okToken = (h) => {
 
 /** Un pedido a Claude Code. Las instrucciones van en un archivo (`--system-prompt-file`): como argumento, Linux corta
  *  a ~128 KB y la foto del cerebro es más grande. Con imágenes, el mensaje va en formato stream-json. */
-function ask(system, user, model, images) {
+function ask(system, user, model, images, effort = "") {
   const sysFile = join(cwd, `system-${randomUUID()}.txt`);
   writeFileSync(sysFile, system || "Respondé en español rioplatense.");
   const withImages = images.length > 0;
-  const args = ["-p", "--model", model, "--tools", "", "--strict-mcp-config", "--no-session-persistence", "--system-prompt-file", sysFile,
+  const args = ["-p", "--model", model, ...(EFFORTS.has(effort) ? ["--effort", effort] : []), "--tools", "", "--strict-mcp-config", "--no-session-persistence", "--system-prompt-file", sysFile,
     ...(withImages ? ["--input-format", "stream-json", "--output-format", "stream-json", "--verbose"] : ["--output-format", "json"])];
   const input = withImages
     ? JSON.stringify({ type: "user", message: { role: "user", content: [{ type: "text", text: user }, ...images.map((im) => ({ type: "image", source: { type: "base64", media_type: im.media, data: im.data } }))] } }) + "\n"
@@ -70,7 +73,9 @@ function ask(system, user, model, images) {
         if (!j) throw new Error("sin resultado");
         // con el motivo de Claude al final (antes se escondía y no se sabía si era el token vencido, mal copiado o el plan)
         if (j.is_error) return done(reject, new Error(/Not logged in|\/login|invalid.*token|token.*invalid|Failed to authenticate|API Error: 401/i.test(String(j.result)) ? "Claude Code no tiene la sesión: revisá CLAUDE_CODE_OAUTH_TOKEN (Claude dijo: " + String(j.result).slice(0, 160) + ")" : String(j.result || "error de Claude").slice(0, 300)));
-        done(resolve, String(j.result || ""));
+        // cuánto gastó (tokens), para medir: en el registro y de vuelta al Worker (nunca el contenido)
+        const u = j.usage || {};
+        done(resolve, { text: String(j.result || ""), usage: { input: u.input_tokens || 0, cache_read: u.cache_read_input_tokens || 0, cache_creation: u.cache_creation_input_tokens || 0, output: u.output_tokens || 0 } });
       } catch { done(reject, new Error("Respuesta rara de Claude Code: " + (err || out).slice(0, 300))); }
     });
     child.stdin.end(input);
@@ -99,10 +104,12 @@ createServer((req, res) => {
     running++;
     const t0 = Date.now();
     try {
-      const text = await ask(system, user, model, images);
+      // si esta versión de Claude Code no conoce --effort, se reintenta sin
+      const effort = String(body.effort || "");
+      const { text, usage } = await ask(system, user, model, images, effort).catch((e) => (effort && /effort|unknown option/i.test(String(e.message)) ? ask(system, user, model, images) : Promise.reject(e)));
       // en el registro no va nada del contenido (los registros de un Space público los ve cualquiera)
-      console.log(`${new Date().toISOString()} ok ${model} ${Date.now() - t0} ms · ${system.length + user.length} caracteres · ${images.length} imágenes`);
-      send(res, 200, { text, model });
+      console.log(`${new Date().toISOString()} ok ${model} ${Date.now() - t0} ms · ${system.length + user.length} caracteres · ${images.length} imágenes · tokens: ${usage.input} nuevos, ${usage.cache_read} de caché, ${usage.cache_creation} a caché, ${usage.output} de salida`);
+      send(res, 200, { text, model, usage });
     } catch (e) {
       console.warn(`${new Date().toISOString()} error: ${String(e.message).slice(0, 300)}`);
       send(res, 422, { error: e.message });   // 422 y no 502: el túnel de Cloudflare reemplaza los 502 y se perdía el motivo
