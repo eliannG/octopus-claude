@@ -26,7 +26,7 @@ kids.push(server);
 // si algo sale mal, se le avisa al Worker por qué (se ve en /health → github_error) y se termina
 const fail = async (why) => {
   console.error(why);
-  try { await fetch(WORKER + "/gh/bye", { method: "POST", headers: { authorization: "Bearer " + API, "content-type": "application/json" }, body: JSON.stringify({ error: why }), signal: AbortSignal.timeout(8000) }); } catch { /* sin Worker */ }
+  try { await fetch(WORKER + "/gh/bye", { method: "POST", headers: { authorization: "Bearer " + API, "content-type": "application/json" }, body: JSON.stringify({ error: why }), signal: AbortSignal.timeout(120_000) }); } catch { /* sin Worker */ }   // el Worker contesta ya lo pendiente con el respaldo
   stop(); process.exit(1);
 };
 
@@ -44,7 +44,55 @@ const pendientes = async () => {
   if (p === 0) { console.log("No hay nada pendiente (ya lo contestó otra corrida o la PC). Me apago."); stop(); process.exit(0); }
 }
 
-// 2. túnel (hasta 3 intentos). Antes se probaba pidiéndose a sí mismo la dirección nueva desde esta máquina y fallaba
+// 2. SIN TÚNEL (si el Worker lo sabe hacer): la corrida le pregunta al Worker si hay pedidos para Claude (/gh/next), los
+//    resuelve con el Claude de esta máquina y devuelve la respuesta (/gh/answer). No hay dirección pública que se caiga
+//    (antes el túnel rápido a veces no se dejaba alcanzar: «530» o «no anduvo en 3 intentos» y todo caía al respaldo).
+const post = async (path, body, ms = 60_000) => {
+  const r = await fetch(WORKER + path, { method: "POST", headers: { authorization: "Bearer " + API, "content-type": "application/json" }, body: JSON.stringify(body), signal: AbortSignal.timeout(ms) });
+  if (!r.ok) throw new Error(`${path} → ${r.status}${r.status === 401 ? " (el secreto OCTOPUS_API_TOKEN no es el API_TOKEN del Worker)" : ""}`);
+  return r.json();
+};
+const sinTunel = await fetch(WORKER + "/gh/cola", { headers: { authorization: "Bearer " + API }, signal: AbortSignal.timeout(10_000) }).then((r) => r.ok).catch(() => false);
+if (sinTunel) {
+  console.log("Modo sin túnel: le pido los pedidos al Worker.");
+  // esperar a que el Claude local esté escuchando
+  for (let i = 0; i < 40; i++) { try { if ((await fetch(`http://127.0.0.1:${PORT}/`, { signal: AbortSignal.timeout(2000) })).ok) break; } catch { /* todavía no */ } await sleep(500); }
+  let ultimo = Date.now(), done = 0, fallas = 0, fin = false;
+  const resolver = async () => {
+    while (!fin) {
+      try {
+        const { pedido } = await post("/gh/next", {}, 40_000);
+        fallas = 0;
+        if (!pedido) continue;
+        ultimo = Date.now();
+        const { id, ...ask } = pedido;
+        let res;
+        try { res = await (await fetch(`http://127.0.0.1:${PORT}/ask`, { method: "POST", headers: { authorization: "Bearer " + token, "content-type": "application/json" }, body: JSON.stringify(ask) })).json(); }
+        catch (e) { res = { error: "Claude local: " + e.message }; }
+        await post("/gh/answer", { id, text: res.text || null, error: res.error || null, usage: res.usage || null, model: res.model || ask.model }, 30_000).catch((e) => console.warn("No pude devolver la respuesta:", e.message));
+        ultimo = Date.now();
+      } catch (e) { fallas++; console.warn("Pidiendo trabajo:", e.message); await sleep(3000); }
+    }
+  };
+  const trabajar = async () => {
+    while (!fin) {
+      try {
+        const j = await post("/gh/work", { cola: true }, 600_000);
+        if (j.processed) { done += j.processed; ultimo = Date.now(); console.log(`Mensaje procesado (${done}). Quedan ${j.pending ?? 0}.`); continue; }
+      } catch (e) { fallas++; console.warn("El Worker no contestó:", e.message); }
+      if (Date.now() - ultimo > LINGER || fallas >= 8) { fin = true; break; }
+      await sleep(4000);
+    }
+  };
+  await Promise.all([trabajar(), resolver(), resolver()]);
+  if (fallas >= 8) await fail("El Worker no contestó en " + WORKER.replace(/^https:\/\//, "").split(".")[0] + ": revisá la dirección (secreto WORKER_URL) y el API_TOKEN.");
+  await post("/gh/bye", {}, 15_000).catch(() => undefined);
+  console.log(`Listo: ${done} mensaje(s). Me apago.`);
+  stop();
+  process.exit(0);
+}
+
+// (Worker viejo, sin cola) 2. túnel (hasta 3 intentos). Antes se probaba pidiéndose a sí mismo la dirección nueva desde esta máquina y fallaba
 //    las 3 veces: el DNS de la máquina de GitHub guarda el «no existe» del nombre recién creado y no lo vuelve a
 //    preguntar por minutos. Ahora: (a) se espera a que cloudflared diga que la conexión quedó registrada; (b) la prueba
 //    la hace el Worker (que es el que la va a usar, desde la red de Cloudflare); (c) protocolo http2 (el QUIC por UDP a
