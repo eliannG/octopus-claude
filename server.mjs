@@ -1,7 +1,8 @@
 // Claude de tu plan para Octopus: lo levanta cloud/gh/runner.mjs dentro de GitHub Actions (ver LEEME.md).
-// Es un servidor chiquito: recibe {system, user, model, images?} del Worker de Cloudflare, se lo pasa a Claude Code en
+// Es un servidor chiquito: recibe {system, user, model, images?, web?} del Worker de Cloudflare, se lo pasa a Claude Code en
 // modo sin interfaz (`claude -p`, con la sesión de tu plan) y devuelve el texto. Sin herramientas: Claude solo piensa;
-// las acciones (notas, agenda, personas) las ejecuta el Worker. Sin dependencias: solo Node 18+.
+// las acciones (notas, agenda, personas) las ejecuta el Worker. Con `web: true` (buscar_web) puede SOLO buscar en
+// internet y abrir páginas (WebSearch, WebFetch). Sin dependencias: solo Node 18+.
 //
 // Variables (Settings → Variables and secrets del Space, como Secret):
 //   OCTOPUS_VM_TOKEN         — clave larga (mínimo 24 caracteres); la misma que CLAUDE_VM_TOKEN del Worker
@@ -21,7 +22,10 @@ const BIN = process.env.CLAUDE_BIN || "claude";
 const MAX_BODY = 12 * 1024 * 1024;      // la foto del cerebro (cientos de KB) y alguna imagen
 const TIMEOUT = +(process.env.CLAUDE_TIMEOUT_MS || 120_000);
 const MAX_PARALLEL = +(process.env.MAX_PARALLEL || 2);
-const MODELS = new Set(["haiku", "sonnet", "opus"]);
+// el Worker manda el id exacto según Ajustes (claude-…); los alias viejos van a los 5.5
+const MODEL_ID = { haiku: "claude-haiku-5-5", sonnet: "claude-sonnet-5-5", opus: "claude-opus-5-5" };
+const ID_OK = /^claude-[a-z0-9][a-z0-9.-]{2,60}$/;
+const modeloDe = (m) => (ID_OK.test(String(m || "")) ? String(m) : MODEL_ID[m] || MODEL_ID.sonnet);
 const EFFORTS = new Set(["low", "medium", "high"]);   // Haiku primero con esfuerzo alto (lo pide el Worker)
 const MEDIA = new Set(["image/jpeg", "image/png", "image/webp", "image/gif"]);
 if (TOKEN.length < 24) { console.error("Falta OCTOPUS_VM_TOKEN (mínimo 24 caracteres)."); process.exit(1); }
@@ -48,11 +52,14 @@ const okToken = (h) => {
 
 /** Un pedido a Claude Code. Las instrucciones van en un archivo (`--system-prompt-file`): como argumento, Linux corta
  *  a ~128 KB y la foto del cerebro es más grande. Con imágenes, el mensaje va en formato stream-json. */
-function ask(system, user, model, images, effort = "") {
+// `ms`: el tope de ESTE pedido (el Worker lo manda: los del cerebro son cortos y si Claude se cuelga conviene cortar y reintentar)
+// `web`: buscar_web del cerebro → SOLO WebSearch y WebFetch (sin web, ninguna herramienta)
+const WEB_TOOLS = "WebSearch,WebFetch";
+function ask(system, user, model, images, effort = "", ms = TIMEOUT, web = false) {
   const sysFile = join(cwd, `system-${randomUUID()}.txt`);
   writeFileSync(sysFile, system || "Respondé en español rioplatense.");
   const withImages = images.length > 0;
-  const args = ["-p", "--model", model, ...(EFFORTS.has(effort) ? ["--effort", effort] : []), "--tools", "", "--strict-mcp-config", "--no-session-persistence", "--system-prompt-file", sysFile,
+  const args = ["-p", "--model", model, ...(EFFORTS.has(effort) ? ["--effort", effort] : []), "--tools", web ? WEB_TOOLS : "", ...(web ? ["--allowedTools", WEB_TOOLS] : []), "--strict-mcp-config", "--no-session-persistence", "--system-prompt-file", sysFile,
     ...(withImages ? ["--input-format", "stream-json", "--output-format", "stream-json", "--verbose"] : ["--output-format", "json"])];
   const input = withImages
     ? JSON.stringify({ type: "user", message: { role: "user", content: [{ type: "text", text: user }, ...images.map((im) => ({ type: "image", source: { type: "base64", media_type: im.media, data: im.data } }))] } }) + "\n"
@@ -61,7 +68,7 @@ function ask(system, user, model, images, effort = "") {
     const child = spawn(BIN, args, { cwd, stdio: ["pipe", "pipe", "pipe"], env: process.env });
     let out = "", err = "";
     const done = (fn, v) => { clearTimeout(timer); rmSync(sysFile, { force: true }); fn(v); };
-    const timer = setTimeout(() => { child.kill("SIGKILL"); done(reject, new Error("Claude tardó demasiado")); }, TIMEOUT);
+    const timer = setTimeout(() => { child.kill("SIGKILL"); done(reject, new Error("Claude tardó demasiado")); }, ms);
     child.stdout.on("data", (d) => { out += d; });
     child.stderr.on("data", (d) => { err += d; });
     child.on("error", (e) => done(reject, new Error("No pude abrir Claude Code: " + e.message)));
@@ -98,7 +105,7 @@ createServer((req, res) => {
     let body;
     try { body = JSON.parse(Buffer.concat(chunks).toString("utf8")); } catch { return send(res, 400, { error: "JSON inválido" }); }
     const system = String(body.system || ""), user = String(body.user || "");
-    const model = MODELS.has(body.model) ? body.model : "sonnet";
+    const model = modeloDe(body.model);
     const images = (Array.isArray(body.images) ? body.images : []).filter((im) => im && MEDIA.has(im.media) && typeof im.data === "string").slice(0, 16);
     if (!user) return send(res, 400, { error: "falta el mensaje" });
     running++;
@@ -106,9 +113,11 @@ createServer((req, res) => {
     try {
       // si esta versión de Claude Code no conoce --effort, se reintenta sin
       const effort = String(body.effort || "");
-      const { text, usage } = await ask(system, user, model, images, effort).catch((e) => (effort && /effort|unknown option/i.test(String(e.message)) ? ask(system, user, model, images) : Promise.reject(e)));
+      const ms = Math.min(TIMEOUT, Math.max(10_000, +body.timeoutMs || TIMEOUT));
+      const web = body.web === true;
+      const { text, usage } = await ask(system, user, model, images, effort, ms, web).catch((e) => (effort && /effort|unknown option/i.test(String(e.message)) ? ask(system, user, model, images, "", ms, web) : Promise.reject(e)));
       // en el registro no va nada del contenido (los registros de un Space público los ve cualquiera)
-      console.log(`${new Date().toISOString()} ok ${model} ${Date.now() - t0} ms · ${system.length + user.length} caracteres · ${images.length} imágenes · tokens: ${usage.input} nuevos, ${usage.cache_read} de caché, ${usage.cache_creation} a caché, ${usage.output} de salida`);
+      console.log(`${new Date().toISOString()} ok ${model} ${Date.now() - t0} ms · ${system.length + user.length} caracteres · ${images.length} imágenes${web ? " · con búsqueda web" : ""} · tokens: ${usage.input} nuevos, ${usage.cache_read} de caché, ${usage.cache_creation} a caché, ${usage.output} de salida`);
       send(res, 200, { text, model, usage });
     } catch (e) {
       console.warn(`${new Date().toISOString()} error: ${String(e.message).slice(0, 300)}`);
